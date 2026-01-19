@@ -1,6 +1,5 @@
 import express from 'express';
 import mongoose from 'mongoose';
-import cors from 'cors';
 import dotenv from 'dotenv';
 import session from 'express-session';
 import MongoStore from 'connect-mongo';
@@ -10,16 +9,37 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 4000;
 
-// CORS configuration
-const corsOptions = {
-  origin: process.env.FRONTEND_URL || 'http://localhost:5173',
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
-};
+// Define allowed origins
+const allowedOrigins = [
+  process.env.FRONTEND_URL,
+  'http://localhost:5173',
+  'https://localhost:5173',
+  'http://127.0.0.1:5173',
+  'https://127.0.0.1:5173'
+].filter(Boolean);
 
-app.use(cors(corsOptions));
-app.options('/', cors(corsOptions)); // Handle preflight requests
+console.log('🌐 Allowed origins:', allowedOrigins);
+
+// Custom CORS middleware without *
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  
+  // Check if origin is in allowed list
+  if (origin && allowedOrigins.includes(origin)) {
+    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Access-Control-Allow-Credentials', 'true');
+    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, Origin, Accept');
+  }
+  
+  // Handle preflight requests
+  if (req.method === 'OPTIONS') {
+    return res.status(200).end();
+  }
+  
+  next();
+});
+
 app.use(express.json());
 
 // Session configuration
@@ -30,34 +50,63 @@ const sessionStore = MongoStore.create({
 });
 
 app.use(session({
-  secret: process.env.SESSION_SECRET || 'your-super-secret-key-change-this-in-production',
+  secret: process.env.SESSION_SECRET || 'default-secret-change-in-production',
   resave: false,
   saveUninitialized: false,
   store: sessionStore,
   cookie: {
     secure: process.env.NODE_ENV === 'production',
     httpOnly: true,
-    maxAge: 24 * 60 * 60 * 1000, // 1 day in milliseconds
+    maxAge: 24 * 60 * 60 * 1000,
     sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
     path: '/'
   },
-  name: 'only4you.sid' // Custom session cookie name
+  name: 'only4you.sid',
+  proxy: process.env.NODE_ENV === 'production'
 }));
 
-// Health check with session info
+// Health check endpoint
 app.get('/health', (req, res) => {
   res.json({ 
     success: true,
     status: 'OK', 
     timestamp: new Date().toISOString(),
     database: mongoose.connection.readyState === 1 ? 'Connected' : 'Disconnected',
-    session: req.session ? 'Active' : 'None',
-    userId: req.session?.userId || 'Not logged in',
-    sessionId: req.sessionID
+    environment: process.env.NODE_ENV || 'development',
+    allowedOrigins: allowedOrigins
   });
 });
 
-// Import and use your routes
+// Test endpoint
+app.get('/api/test', (req, res) => {
+  res.json({
+    success: true,
+    message: 'API is working!',
+    timestamp: new Date().toISOString(),
+    session: req.session ? 'Active' : 'Not set',
+    origin: req.headers.origin
+  });
+});
+
+// API Root endpoint
+app.get('/api', (req, res) => {
+  res.json({
+    message: 'Only4You E-commerce API',
+    version: '1.0.0',
+    endpoints: {
+      auth: '/api/auth',
+      products: '/api/products',
+      cart: '/api/cart',
+      wishlist: '/api/wishlist',
+      orders: '/api/orders',
+      health: '/health',
+      test: '/api/test'
+    },
+    status: 'Running'
+  });
+});
+
+// Import routes
 import authRoutes from './routes/authRoutes.js';
 import productRoutes from './routes/productRoutes.js';
 import cartRoutes from './routes/cartRoutes.js';
@@ -70,20 +119,44 @@ app.use('/api/cart', cartRoutes);
 app.use('/api/wishlist', wishlistRoutes);
 app.use('/api/orders', orderRoutes);
 
+// Root redirect
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Only4You E-commerce API',
+    documentation: '/api',
+    health: '/health',
+    test: '/api/test'
+  });
+});
+
+// 404 handler for API routes
+app.use('/api/', (req, res) => {
+  res.status(404).json({
+    success: false,
+    error: 'API endpoint not found',
+    path: req.originalUrl,
+    availableEndpoints: [
+      '/api',
+      '/api/test',
+      '/api/auth',
+      '/api/products',
+      '/api/cart', 
+      '/api/wishlist',
+      '/api/orders',
+      '/health'
+    ]
+  });
+});
+
 // Global error handler
 app.use((err, req, res, next) => {
-  console.error('Server error:', err);
-  
-  // Clear session on authentication errors
-  if (err.message.includes('session') || err.message.includes('auth')) {
-    if (req.session) {
-      req.session.destroy();
-    }
-  }
+  console.error('Server error:', err.message);
   
   res.status(err.status || 500).json({
     success: false,
-    error: err.message || 'Internal server error'
+    error: process.env.NODE_ENV === 'production' 
+      ? 'Internal server error' 
+      : err.message
   });
 });
 
@@ -92,33 +165,16 @@ mongoose.connect(process.env.MONGODB_URI)
   .then(() => {
     console.log('✅ MongoDB connected');
     
-    // Clean up old sessions after a short delay to ensure store is ready
-    setTimeout(async () => {
-      try {
-        // Get the MongoDB client from mongoose connection
-        const client = mongoose.connection.getClient();
-        const db = client.db();
-        const sessionsCollection = db.collection('sessions');
-        
-        // Delete expired sessions
-        const result = await sessionsCollection.deleteMany({
-          expires: { $lt: new Date() }
-        });
-        console.log(`🧹 Cleaned up ${result.deletedCount} expired sessions`);
-      } catch (error) {
-        console.error('Error cleaning up expired sessions:', error);
-      }
-    }, 1000); // Wait 1 second for store to initialize
-    
-    app.listen(PORT, () => {
-      console.log(`✅ Server running on http://localhost:${PORT}`);
-      console.log(`📡 Health: http://localhost:${PORT}/health`);
-      console.log(`📊 Sessions stored in MongoDB collection: sessions`);
-      console.log(`🍪 Session cookie name: only4you.sid`);
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`✅ Server running on port ${PORT}`);
+      console.log(`📡 Environment: ${process.env.NODE_ENV}`);
+      console.log(`🌐 Allowed origins:`, allowedOrigins);
+      console.log(`🔗 Test URL: https://app-backend-2-sz8z.onrender.com/api/test`);
+      console.log(`🔗 Health URL: https://app-backend-2-sz8z.onrender.com/health`);
     });
   })
   .catch(err => {
-    console.error('❌ MongoDB connection error:', err);
+    console.error('❌ MongoDB connection error:', err.message);
     process.exit(1);
   });
 
